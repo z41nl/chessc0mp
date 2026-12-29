@@ -99,8 +99,14 @@ h1, h2, h3 {
     color: #ffffff;
     line-height: 1.25;
 }
+.winner-badge, .winners-final-player, .player-row {
+    word-break: break-word;
+    overflow-wrap: anywhere;
+    white-space: normal;
+    line-height: 1.35;
+}
 .winner-badge {
-    font-size: 17px;
+    font-size: 15px;
     font-weight: 800;
     padding: 6px 10px;
     border-radius: 8px;
@@ -110,17 +116,17 @@ h1, h2, h3 {
     margin-bottom: 6px;
 }
 .winners-final-badge {
-    font-size: 22px !important;
+    font-size: 20px !important;
     padding: 10px 14px !important;
     margin-bottom: 10px !important;
 }
 .winners-final-player {
-    font-size: 21px !important;
+    font-size: 19px !important;
     font-weight: 700 !important;
     padding: 8px 6px !important;
 }
 .player-row {
-    font-size: 16px;
+    font-size: 15px;
     font-weight: 600;
     padding: 4px 2px;
 }
@@ -140,8 +146,14 @@ div[data-testid="stMetric"] div[data-testid="stMetricValue"] {
 .stButton button {
     border-radius: 10px;
     min-height: 46px;
-    font-size: 15px !important;
+    height: auto !important;
+    padding: 8px 10px !important;
+    font-size: 13px !important;
     font-weight: 700 !important;
+    white-space: normal !important;
+    word-break: break-word !important;
+    overflow-wrap: anywhere !important;
+    line-height: 1.3 !important;
 }
 .footer {
     text-align: center;
@@ -238,7 +250,6 @@ def _set_match_winner(match, player):
 
 
 def _sync_match_slots(match, a, b):
-    """대진 슬롯(a, b)이 변경되면 기존 승패를 초기화하고 부전승(BYE)을 반영합니다."""
     if match["a"] != a or match["b"] != b:
         match["winner"] = None
         match["loser"] = None
@@ -257,12 +268,27 @@ def _sync_match_slots(match, a, b):
         match["loser"] = None
 
 
+def _spread_byes(names, size):
+    """부전승(None)이 한쪽에 몰리지 않도록 짝수 슬롯 간격으로 분산 배치합니다."""
+    slots = [None] * size
+    even_indices = list(range(0, size, 2))
+    odd_indices = list(range(1, size, 2))
+
+    idx = 0
+    for name in names:
+        if idx < len(even_indices):
+            slots[even_indices[idx]] = name
+        else:
+            slots[odd_indices[idx - len(even_indices)]] = name
+        idx += 1
+    return slots
+
+
 def make_bracket(names):
     size = 2 ** ceil(log2(len(names)))
     total_rounds = int(log2(size))
 
-    players = list(names)
-    players += [None] * (size - len(players))
+    players = _spread_byes(list(names), size)
 
     winners = []
     first_round = []
@@ -301,19 +327,8 @@ def make_bracket(names):
             for _ in range(max(1, count))
         ])
 
-    grand_final = {
-        "a": None,
-        "b": None,
-        "winner": None,
-        "loser": None
-    }
-
-    reset_final = {
-        "a": None,
-        "b": None,
-        "winner": None,
-        "loser": None
-    }
+    grand_final = {"a": None, "b": None, "winner": None, "loser": None}
+    reset_final = {"a": None, "b": None, "winner": None, "loser": None}
 
     bracket = {
         "format": "double_elimination",
@@ -415,7 +430,6 @@ def create_tournament(title, names):
     pin_hash = hash_pin(pin, salt)
 
     now = datetime.now().isoformat()
-
     bracket = make_bracket(names)
 
     with connect() as con:
@@ -491,7 +505,6 @@ def select_winner(tid, bracket, section, r, i, player):
         return
 
     _set_match_winner(match, player)
-
     update_bracket(bracket)
     save_bracket(tid, bracket)
 
@@ -579,12 +592,19 @@ def render_match_card(
                 )
 
 
+def _auto_columns_per_row(match_count):
+    """카드 폭이 좁아져 글자가 세로로 꺾이지 않도록 행당 열 수를 자동 조정합니다."""
+    if match_count <= 4:
+        return match_count
+    if match_count <= 8:
+        return 4
+    return 4
+
+
 def render_triangle_rounds(tid, bracket, rounds_list, section, prefix, can_edit):
-    """각 라운드를 중앙 정렬된 피라미드/삼각형 형태로 렌더링합니다."""
     if not rounds_list:
         return
 
-    max_matches = max(len(r_matches) for r_matches in rounds_list)
     total_rounds = len(rounds_list)
 
     for r, matches in enumerate(rounds_list):
@@ -596,39 +616,29 @@ def render_triangle_rounds(tid, bracket, rounds_list, section, prefix, can_edit)
                 f'<div class="winners-final-header">👑 {label}</div>',
                 unsafe_allow_html=True
             )
-            match_count = len(matches)
-            side_pad = 0.8 if match_count == 1 else 0.0
-            if side_pad > 0:
-                col_widths = [side_pad] + [3.6] * match_count + [side_pad]
-                cols = st.columns(col_widths)
-                match_cols = cols[1:-1]
-            else:
-                match_cols = st.columns(match_count)
         else:
             st.markdown(f'<div class="round-header">{label}</div>', unsafe_allow_html=True)
-            match_count = len(matches)
-            side_pad = max(0.0, (max_matches - match_count) * 0.65)
 
-            if side_pad > 0:
-                col_widths = [side_pad] + [1.0] * match_count + [side_pad]
-                cols = st.columns(col_widths)
-                match_cols = cols[1:-1]
-            else:
-                match_cols = st.columns(match_count)
+        match_count = len(matches)
+        cols_per_row = _auto_columns_per_row(match_count)
 
-        for i, match in enumerate(matches):
-            with match_cols[i]:
-                render_match_card(
-                    tid,
-                    bracket,
-                    section,
-                    r,
-                    i,
-                    match,
-                    can_edit,
-                    f"{prefix} 경기",
-                    is_winners_final=is_winners_final
-                )
+        for start in range(0, match_count, cols_per_row):
+            chunk = matches[start:start + cols_per_row]
+            row_cols = st.columns(cols_per_row)
+            for offset, match in enumerate(chunk):
+                idx = start + offset
+                with row_cols[offset]:
+                    render_match_card(
+                        tid,
+                        bracket,
+                        section,
+                        r,
+                        idx,
+                        match,
+                        can_edit,
+                        f"{prefix} 경기",
+                        is_winners_final=is_winners_final
+                    )
 
 
 # =====================================
@@ -664,7 +674,6 @@ tid = params.get("id")
 # =====================================
 
 if tid:
-
     row = get_tournament(tid)
 
     if not row:
@@ -672,7 +681,6 @@ if tid:
         if st.button("메인으로 돌아가기"):
             st.query_params.clear()
             st.rerun()
-
     else:
         bracket = normalize_bracket(json.loads(row["rounds"]))
         participants = json.loads(row["participants"])
@@ -728,11 +736,7 @@ if tid:
                     submitted = st.form_submit_button("로그인")
 
                     if submitted:
-                        if verify_pin(
-                            pin_input,
-                            row["pin_salt"],
-                            row["pin_hash"]
-                        ):
+                        if verify_pin(pin_input, row["pin_salt"], row["pin_hash"]):
                             st.session_state.edit_ids.add(tid)
                             st.success("관리자 인증 성공!")
                             st.rerun()
@@ -741,11 +745,9 @@ if tid:
         else:
             st.success("관리자 모드 (더블 엘리미네이션)")
 
-        # 1. 승자조 (삼각형 배치)
         st.subheader("⚔️ 승자조 (Winners Bracket)")
         render_triangle_rounds(tid, bracket, winners, "winners", "승자조", can_edit)
 
-        # 2. 패자조 (삼각형 배치)
         st.divider()
         st.subheader("🔥 패자조 (Losers Bracket)")
         if losers:
@@ -753,7 +755,6 @@ if tid:
         else:
             st.info("참가자가 2명인 경우 패자조 라운드 없이 결승으로 바로 진행됩니다.")
 
-        # 3. 그랜드 파이널 & 브래킷 리셋 (삼각형 꼭짓점)
         st.divider()
         st.subheader("👑 그랜드 파이널 (Grand Final)")
 
@@ -764,54 +765,37 @@ if tid:
             with c_gf:
                 st.markdown('<div class="round-header">그랜드 파이널</div>', unsafe_allow_html=True)
                 st.caption("A: 승자조 우승자(무패) / B: 패자조 우승자(1패)")
-                render_match_card(
-                    tid, bracket, "grand_final", 0, 0, grand_final, can_edit, "그랜드 파이널"
-                )
+                render_match_card(tid, bracket, "grand_final", 0, 0, grand_final, can_edit, "그랜드 파이널")
             with c_rf:
                 st.markdown('<div class="round-header">브래킷 리셋 결승</div>', unsafe_allow_html=True)
                 st.caption("패자조 진출자가 그랜드 파이널 승리 후 최종 결정전 진행")
-                render_match_card(
-                    tid, bracket, "reset_final", 0, 0, reset_final, can_edit, "리셋 결승"
-                )
+                render_match_card(tid, bracket, "reset_final", 0, 0, reset_final, can_edit, "리셋 결승")
         else:
             _, c_gf, _ = st.columns([1.3, 1.4, 1.3])
             with c_gf:
                 st.markdown('<div class="round-header">그랜드 파이널</div>', unsafe_allow_html=True)
                 st.caption("A: 승자조 우승자(무패) / B: 패자조 우승자(1패)")
-                render_match_card(
-                    tid, bracket, "grand_final", 0, 0, grand_final, can_edit, "그랜드 파이널"
-                )
+                render_match_card(tid, bracket, "grand_final", 0, 0, grand_final, can_edit, "그랜드 파이널")
 
         st.divider()
         st.subheader("🔗 공유")
-
         st.code(f"?id={tid}")
-
-        st.caption(
-            "현재 브라우저 주소를 복사하면 다른 사람도 대진표를 볼 수 있습니다."
-        )
+        st.caption("현재 브라우저 주소를 복사하면 다른 사람도 대진표를 볼 수 있습니다.")
 
 # =====================================
 # 메인 페이지
 # =====================================
 
 else:
-
     st.subheader("✨ 새로운 대회 만들기 (더블 엘리미네이션)")
 
     with st.form("create_form"):
-
-        title = st.text_input(
-            "대회 이름",
-            placeholder="예: 2026 학교 축구 대회"
-        )
-
+        title = st.text_input("대회 이름", placeholder="예: 2026 학교 축구 대회")
         names_text = st.text_area(
             "참가자 이름",
             placeholder="김철수\n이영희\n박민수\n최지우",
             height=220
         )
-
         st.caption("한 줄에 한 명씩 입력해주세요. 최소 2명 ~ 최대 128명 (2패 탈락 방식).")
 
         submitted = st.form_submit_button(
@@ -820,51 +804,31 @@ else:
         )
 
         if submitted:
-
-            names = [
-                n.strip()
-                for n in names_text.splitlines()
-                if n.strip()
-            ]
+            names = [n.strip() for n in names_text.splitlines() if n.strip()]
 
             if not title.strip():
                 st.error("대회 이름을 입력해주세요.")
-
             elif len(names) < 2:
                 st.error("최소 2명의 참가자가 필요합니다.")
-
             elif len(names) > 128:
                 st.error("참가자는 최대 128명까지 가능합니다.")
-
             elif len(set(names)) != len(names):
                 st.error("중복된 참가자 이름이 있습니다.")
-
             elif any(len(n) > 50 for n in names):
                 st.error("참가자 이름은 50자 이하로 입력해주세요.")
-
             elif len(title.strip()) > 100:
                 st.error("대회 이름은 100자 이하로 입력해주세요.")
-
             else:
-                new_id, new_pin = create_tournament(
-                    title.strip(),
-                    names
-                )
-
+                new_id, new_pin = create_tournament(title.strip(), names)
                 st.session_state.edit_ids.add(new_id)
                 st.session_state.new_pin = new_pin
-
                 st.query_params["id"] = new_id
                 st.rerun()
 
     if "new_pin" in st.session_state:
-        st.warning(
-            "⚠️ 이 PIN은 대회 수정 권한을 위한 번호입니다. "
-            "안전한 곳에 따로 보관하세요."
-        )
+        st.warning("⚠️ 이 PIN은 대회 수정 권한을 위한 번호입니다. 안전한 곳에 따로 보관하세요.")
         st.code(st.session_state.new_pin)
         st.caption("PIN을 잊으면 기존 대회를 수정할 수 없습니다.")
-
         if st.button("PIN 확인 완료"):
             del st.session_state.new_pin
             st.rerun()
@@ -873,27 +837,17 @@ else:
     st.subheader("🌍 공개된 대회 목록")
 
     tournaments = get_all_tournaments()
-
     if not tournaments:
         st.info("아직 만들어진 대회가 없습니다.")
 
     for item in tournaments:
-
         names = json.loads(item["participants"])
-
         with st.container(border=True):
-
             c1, c2, c3 = st.columns([3, 1, 1])
-
             c1.markdown(f"### 🏆 {item['title']}")
             c1.caption(item["created_at"][:10])
-
             c2.metric("참가자", f"{len(names)}명")
-
-            if c3.button(
-                "대회 보기",
-                key=f"open_{item['id']}"
-            ):
+            if c3.button("대회 보기", key=f"open_{item['id']}"):
                 st.query_params["id"] = item["id"]
                 st.rerun()
 
