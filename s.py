@@ -6,6 +6,9 @@ import uuid
 import secrets
 import hashlib
 import hmac
+import base64
+import urllib.request
+import urllib.error
 from datetime import datetime
 from math import ceil, log2
 
@@ -23,6 +26,140 @@ DB_PATH = os.getenv("DB_PATH", "./data/tournaments.db")
 os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
 
 ADMIN_MASTER_PIN = os.getenv("ADMIN_MASTER_PIN", "111111")
+
+
+def _get_secret(key, default=""):
+    try:
+        if key in st.secrets:
+            return str(st.secrets[key])
+    except Exception:
+        pass
+    return os.getenv(key, default)
+
+
+GITHUB_TOKEN = _get_secret("GITHUB_TOKEN", "")
+GITHUB_REPO = _get_secret("GITHUB_REPO", "z41nl/chess-comp")
+GITHUB_BRANCH = _get_secret("GITHUB_BRANCH", "main")
+GITHUB_DB_PATH = _get_secret("GITHUB_DB_PATH", "data/tournaments.db")
+
+
+# =====================================
+# GITHUB DB 동기화
+# =====================================
+
+def _github_headers():
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "tournament-arena-streamlit",
+    }
+    if GITHUB_TOKEN:
+        headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
+    return headers
+
+
+def _github_contents_url():
+    return f"https://api.github.com/repos/{GITHUB_REPO}/contents/{GITHUB_DB_PATH}"
+
+
+def _github_get_file():
+    url = f"{_github_contents_url()}?ref={GITHUB_BRANCH}"
+    req = urllib.request.Request(url, headers=_github_headers(), method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+
+
+def sync_db_from_github(force=False):
+    """GitHub 저장소의 DB 파일을 로컬 DB_PATH로 복원합니다."""
+    if not GITHUB_REPO:
+        return False, "GITHUB_REPO 미설정"
+
+    local_exists = os.path.exists(DB_PATH) and os.path.getsize(DB_PATH) > 0
+    if local_exists and not force:
+        return False, "로컬 DB 존재"
+
+    try:
+        meta = _github_get_file()
+        if not meta or "content" not in meta:
+            return False, "원격 DB 없음"
+
+        raw_bytes = base64.b64decode(meta["content"])
+        with open(DB_PATH, "wb") as f:
+            f.write(raw_bytes)
+
+        st.session_state["gh_db_sha"] = meta.get("sha")
+        return True, "GitHub에서 DB 복원 완료"
+    except Exception as e:
+        return False, f"복원 실패: {e}"
+
+
+def sync_db_to_github(message="chore: sync tournaments.db"):
+    """로컬 SQLite DB를 GitHub 저장소에 커밋합니다."""
+    if not GITHUB_TOKEN:
+        return False, "GITHUB_TOKEN 미설정 (로컬 저장만 수행)"
+    if not os.path.exists(DB_PATH):
+        return False, "로컬 DB 파일 없음"
+
+    try:
+        with open(DB_PATH, "rb") as f:
+            content_b64 = base64.b64encode(f.read()).decode("ascii")
+
+        sha = st.session_state.get("gh_db_sha")
+        if not sha:
+            meta = _github_get_file()
+            if meta:
+                sha = meta.get("sha")
+
+        payload = {
+            "message": message,
+            "content": content_b64,
+            "branch": GITHUB_BRANCH,
+        }
+        if sha:
+            payload["sha"] = sha
+
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            _github_contents_url(),
+            data=data,
+            headers=_github_headers(),
+            method="PUT",
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            new_sha = (body.get("content") or {}).get("sha")
+            if new_sha:
+                st.session_state["gh_db_sha"] = new_sha
+        return True, "GitHub 동기화 완료"
+    except urllib.error.HTTPError as e:
+        if e.code == 409:
+            # SHA 충돌 시 최신 SHA 재조회 후 1회 재시도
+            try:
+                meta = _github_get_file()
+                if meta and meta.get("sha"):
+                    st.session_state["gh_db_sha"] = meta["sha"]
+                    payload["sha"] = meta["sha"]
+                    req2 = urllib.request.Request(
+                        _github_contents_url(),
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers=_github_headers(),
+                        method="PUT",
+                    )
+                    with urllib.request.urlopen(req2, timeout=20) as resp2:
+                        body2 = json.loads(resp2.read().decode("utf-8"))
+                        st.session_state["gh_db_sha"] = (body2.get("content") or {}).get("sha")
+                    return True, "충돌 해결 후 GitHub 동기화 완료"
+            except Exception as e2:
+                return False, f"재시도 실패: {e2}"
+        return False, f"GitHub 업로드 오류 ({e.code})"
+    except Exception as e:
+        return False, f"GitHub 동기화 실패: {e}"
+
 
 # =====================================
 # 디자인
@@ -175,7 +312,18 @@ def connect():
     return con
 
 
+def checkpoint_db():
+    """WAL 내용을 메인 DB 파일로 플러시해 GitHub 업로드 시 누락을 방지합니다."""
+    with connect() as con:
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        con.commit()
+
+
 def init_db():
+    if "db_bootstrapped" not in st.session_state:
+        sync_db_from_github(force=False)
+        st.session_state["db_bootstrapped"] = True
+
     with connect() as con:
         con.execute("PRAGMA journal_mode=WAL")
         con.execute("""
@@ -233,8 +381,16 @@ def normalize_bracket(raw_bracket):
 
 
 # =====================================
-# DOUBLE ELIMINATION 대진표 생성 및 갱신
+# 무작위 셔플 & DOUBLE ELIMINATION 대진표
 # =====================================
+
+def shuffle_players(names):
+    arr = list(names)
+    for i in range(len(arr) - 1, 0, -1):
+        j = secrets.randbelow(i + 1)
+        arr[i], arr[j] = arr[j], arr[i]
+    return arr
+
 
 def _set_match_winner(match, player):
     if player is None:
@@ -269,7 +425,6 @@ def _sync_match_slots(match, a, b):
 
 
 def _spread_byes(names, size):
-    """부전승(None)이 한쪽에 몰리지 않도록 짝수 슬롯 간격으로 분산 배치합니다."""
     slots = [None] * size
     even_indices = list(range(0, size, 2))
     odd_indices = list(range(1, size, 2))
@@ -419,10 +574,11 @@ def update_bracket(bracket):
 
 
 # =====================================
-# 데이터 저장
+# 데이터 저장 및 백업/복원
 # =====================================
 
 def create_tournament(title, names):
+    shuffled_names = shuffle_players(names)
     tournament_id = uuid.uuid4().hex[:12]
     pin = str(secrets.randbelow(90000000) + 10000000)
 
@@ -430,7 +586,7 @@ def create_tournament(title, names):
     pin_hash = hash_pin(pin, salt)
 
     now = datetime.now().isoformat()
-    bracket = make_bracket(names)
+    bracket = make_bracket(shuffled_names)
 
     with connect() as con:
         con.execute("""
@@ -439,7 +595,7 @@ def create_tournament(title, names):
         """, (
             tournament_id,
             title,
-            json.dumps(names, ensure_ascii=False),
+            json.dumps(shuffled_names, ensure_ascii=False),
             json.dumps(bracket, ensure_ascii=False),
             salt,
             pin_hash,
@@ -447,6 +603,10 @@ def create_tournament(title, names):
             now
         ))
         con.commit()
+
+    checkpoint_db()
+    ok, msg = sync_db_to_github(f"feat: create tournament {title} ({tournament_id})")
+    st.session_state["last_sync_msg"] = f"{'✅' if ok else '⚠️'} {msg}"
 
     return tournament_id, pin
 
@@ -469,6 +629,46 @@ def get_all_tournaments():
         """).fetchall()
 
 
+def export_all_tournaments_json():
+    with connect() as con:
+        rows = con.execute("SELECT * FROM tournaments ORDER BY created_at DESC").fetchall()
+    payload = [dict(r) for r in rows]
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def import_tournaments_json(raw_text):
+    items = json.loads(raw_text)
+    if not isinstance(items, list):
+        raise ValueError("JSON 최상위는 리스트여야 합니다.")
+
+    imported = 0
+    with connect() as con:
+        for item in items:
+            if not all(k in item for k in ("id", "title", "participants", "rounds", "pin_salt", "pin_hash")):
+                continue
+            now = datetime.now().isoformat()
+            con.execute("""
+            INSERT OR REPLACE INTO tournaments
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                str(item["id"]),
+                str(item["title"]),
+                item["participants"] if isinstance(item["participants"], str) else json.dumps(item["participants"], ensure_ascii=False),
+                item["rounds"] if isinstance(item["rounds"], str) else json.dumps(item["rounds"], ensure_ascii=False),
+                str(item["pin_salt"]),
+                str(item["pin_hash"]),
+                item.get("created_at") or now,
+                item.get("updated_at") or now,
+            ))
+            imported += 1
+        con.commit()
+
+    checkpoint_db()
+    ok, msg = sync_db_to_github(f"chore: import {imported} tournaments")
+    st.session_state["last_sync_msg"] = f"{'✅' if ok else '⚠️'} {msg}"
+    return imported
+
+
 def save_bracket(tid, bracket):
     with connect() as con:
         con.execute("""
@@ -481,6 +681,10 @@ def save_bracket(tid, bracket):
             tid
         ))
         con.commit()
+
+    checkpoint_db()
+    ok, msg = sync_db_to_github(f"chore: update bracket {tid}")
+    st.session_state["last_sync_msg"] = f"{'✅' if ok else '⚠️'} {msg}"
 
 
 # =====================================
@@ -593,11 +797,8 @@ def render_match_card(
 
 
 def _auto_columns_per_row(match_count):
-    """카드 폭이 좁아져 글자가 세로로 꺾이지 않도록 행당 열 수를 자동 조정합니다."""
     if match_count <= 4:
         return match_count
-    if match_count <= 8:
-        return 4
     return 4
 
 
@@ -661,6 +862,9 @@ st.markdown(
     '<div class="subtitle">DOUBLE ELIMINATION · TRIANGLE BRACKET · COMPETE · CHAMPION</div>',
     unsafe_allow_html=True
 )
+
+if st.session_state.get("last_sync_msg"):
+    st.caption(f"GitHub DB 상태 ({GITHUB_REPO}): {st.session_state['last_sync_msg']}")
 
 # =====================================
 # 페이지 선택
@@ -796,7 +1000,7 @@ else:
             placeholder="김철수\n이영희\n박민수\n최지우",
             height=220
         )
-        st.caption("한 줄에 한 명씩 입력해주세요. 최소 2명 ~ 최대 128명 (2패 탈락 방식).")
+        st.caption("한 줄에 한 명씩 입력해주세요. 생성 시 무작위로 섞여 배정됩니다. 최소 2명 ~ 최대 128명.")
 
         submitted = st.form_submit_button(
             "🏆 더블 엘리미네이션 대진표 생성하기",
@@ -834,6 +1038,40 @@ else:
             st.rerun()
 
     st.divider()
+    st.subheader("💾 GitHub DB 동기화 & JSON 백업")
+    st.caption(f"저장소: `{GITHUB_REPO}` (`{GITHUB_DB_PATH}` @ `{GITHUB_BRANCH}`)")
+
+    col_sync1, col_sync2, col_dl, col_ul = st.columns(4)
+    with col_sync1:
+        if st.button("🔄 GitHub에서 불러오기", use_container_width=True):
+            ok, msg = sync_db_from_github(force=True)
+            st.session_state["last_sync_msg"] = f"{'✅' if ok else '⚠️'} {msg}"
+            st.rerun()
+    with col_sync2:
+        if st.button("☁️ GitHub에 지금 저장", use_container_width=True):
+            checkpoint_db()
+            ok, msg = sync_db_to_github("chore: manual db sync")
+            st.session_state["last_sync_msg"] = f"{'✅' if ok else '⚠️'} {msg}"
+            st.rerun()
+    with col_dl:
+        st.download_button(
+            "⬇️ JSON 백업",
+            data=export_all_tournaments_json(),
+            file_name="tournaments_backup.json",
+            mime="application/json",
+            use_container_width=True
+        )
+    with col_ul:
+        uploaded = st.file_uploader("⬆️ JSON 복원", type=["json"], label_visibility="collapsed")
+        if uploaded is not None:
+            try:
+                count = import_tournaments_json(uploaded.getvalue().decode("utf-8"))
+                st.success(f"{count}개 대회를 복원했습니다.")
+                st.rerun()
+            except Exception as e:
+                st.error(f"복원 실패: {e}")
+
+    st.divider()
     st.subheader("🌍 공개된 대회 목록")
 
     tournaments = get_all_tournaments()
@@ -852,6 +1090,6 @@ else:
                 st.rerun()
 
 st.markdown(
-    '<div class="footer">TOURNAMENT ARENA · 2026</div>',
+    '<div class="footer">TOURNAMENT ARENA · 2027</div>',
     unsafe_allow_html=True
 )
